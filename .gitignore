@@ -4,3 +4,16 @@ __pycache__/
 *.pyc
 logs/
 .pytest_cache/
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+backups/
+*.db
+node_modules/
+*.tsbuildinfo
+*.bak
+.env.*
+!.env.example
+.claude/settings.local.json
+.runtime/

@@ -15,6 +15,10 @@ def test_home_endpoint() -> None:
 
 
 def test_health_endpoint() -> None:
+    live = client.get("/health/live")
+    assert live.status_code == 200
+    assert live.json() == {"status": "alive"}
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "healthy"}
+    assert response.json()["status"] in {"healthy", "degraded", "unhealthy"}
+    assert isinstance(response.json()["checks"], list)

@@ -1,0 +1,102 @@
+/* Tradosphere AI Centralized Design Tokens
+ * Hybrid institutional terminal + modern SaaS palette.
+ * Restrained semantic tones — zero neon effects, gradients, or heavy blur.
+ */
+
+:root {
+  color-scheme: light;
+  /* Typography */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+
+  /* Spacing & Radii */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.75rem;
+
+  /* Light Theme Surfaces */
+  --bg-canvas: #f6f8fa;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-subtle: #f0f3f7;
+  --bg-hover: #eaeff5;
+
+  /* Light Theme Text */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  /* Light Theme Borders & Separators */
+  --border-default: #e2e8f0;
+  --border-subtle: #edf2f7;
+  --border-strong: #cbd5e1;
+
+  /* Brand / Primary Action (Institutional Amber / Gold) */
+  --accent-primary: #d97706;
+  --accent-primary-hover: #b45309;
+  --accent-primary-foreground: #ffffff;
+  --focus-ring: #f59e0b;
+
+  /* Restrained Market & Status Tokens (Light) */
+  --market-bullish: #15803d;
+  --market-bullish-soft: #dcfce7;
+  --market-bullish-border: #bbf7d0;
+
+  --market-bearish: #b91c1c;
+  --market-bearish-soft: #fee2e2;
+  --market-bearish-border: #fecaca;
+
+  --status-success: #15803d;
+  --status-success-soft: #dcfce7;
+  --status-warning: #b45309;
+  --status-warning-soft: #fef3c7;
+  --status-error: #b91c1c;
+  --status-error-soft: #fee2e2;
+  --status-info: #1d4ed8;
+  --status-info-soft: #dbeafe;
+}
+
+.dark {
+  color-scheme: dark;
+  /* Dark Institutional Terminal Surfaces */
+  --bg-canvas: #0b0f14;
+  --bg-surface: #111722;
+  --bg-surface-elevated: #161e2c;
+  --bg-surface-subtle: #141b26;
+  --bg-hover: #1c2536;
+
+  /* Dark Theme Text */
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+
+  /* Dark Theme Borders & Separators */
+  --border-default: #1e293b;
+  --border-subtle: #16202f;
+  --border-strong: #334155;
+
+  /* Brand / Primary Action (Institutional Amber / Gold) */
+  --accent-primary: #f59e0b;
+  --accent-primary-hover: #d97706;
+  --accent-primary-foreground: #0b0f14;
+  --focus-ring: #fbbf24;
+
+  /* Restrained Market & Status Tokens (Dark) */
+  --market-bullish: #22c55e;
+  --market-bullish-soft: #0f291e;
+  --market-bullish-border: #14532d;
+
+  --market-bearish: #ef4444;
+  --market-bearish-soft: #2c1215;
+  --market-bearish-border: #7f1d1d;
+
+  --status-success: #22c55e;
+  --status-success-soft: #0f291e;
+  --status-warning: #f59e0b;
+  --status-warning-soft: #2b210b;
+  --status-error: #ef4444;
+  --status-error-soft: #2c1215;
+  --status-info: #60a5fa;
+  --status-info-soft: #172554;
+}
