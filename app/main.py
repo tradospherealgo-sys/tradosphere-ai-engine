@@ -21,6 +21,7 @@ from app.core.health import ReadinessReport, evaluate_readiness
 from app.backtesting.runner import BacktestRunner
 from app.alerts.service import AlertService
 from app.api.ai_options import router as ai_options_router
+from app.api.intelligence import router as intelligence_router
 from app.api.market_data import router as market_data_router
 from app.api.persistence import router as persistence_router
 from app.api.trading import router as trading_router
@@ -43,6 +44,8 @@ from app.core.telemetry import (
 )
 from app.database.session import DatabaseManager
 from app.derivatives.options_analytics import OptionsAnalyticsService
+from app.exchange.delta_market_feed import DeltaMarketFeedClient
+from app.intelligence.live_order_flow import LiveOrderFlowService
 from app.paper_trading.schemas import PaperTradingConfig
 from app.paper_trading.service import PaperTradingService
 from app.services.market_data_service import MarketDataService
@@ -186,9 +189,37 @@ def create_app(
             telemetry_svc.start()
         if resolved_settings.health_watchdog_enabled and resolved_settings.app_env != "test":
             watchdog.start()
+
+        # Task 25A: live Delta India order-flow feed. Enabled when the real
+        # market-data feed is enabled and we are not in test/CI. The feed
+        # subscribes only to PUBLIC channels (all_trades, l2_orderbook).
+        live_feed_client: DeltaMarketFeedClient | None = None
+        live_of_svc: LiveOrderFlowService | None = None
+        symbols_env = os.environ.get("TRADOSPHERE_LIVE_SYMBOLS", "BTCUSD,ETHUSD")
+        live_symbols = [s.strip() for s in symbols_env.split(",") if s.strip()]
+        live_enabled = (
+            resolved_settings.market_data_enabled
+            and resolved_settings.app_env != "test"
+            and os.environ.get("TRADOSPHERE_LIVE_ORDER_FLOW", "1") != "0"
+            and bool(live_symbols)
+        )
+        if live_enabled:
+            live_feed_client = DeltaMarketFeedClient(symbols=live_symbols)
+            live_of_svc = LiveOrderFlowService(live_feed_client)
+            live_feed_client.start()
+            live_of_svc.start()
+            fastapi_app.state.delta_market_feed = live_feed_client
+            fastapi_app.state.live_order_flow_service = live_of_svc
+        else:
+            fastapi_app.state.delta_market_feed = None
+            fastapi_app.state.live_order_flow_service = None
         try:
             yield
         finally:
+            if live_of_svc is not None:
+                await live_of_svc.aclose()
+            if live_feed_client is not None:
+                await live_feed_client.aclose()
             await watchdog.stop()
             if alert_svc.notifier is not None:
                 await asyncio.to_thread(alert_svc.notifier.close)
@@ -317,6 +348,7 @@ def create_app(
     application.include_router(persistence_router)
     application.include_router(ai_options_router)
     application.include_router(trading_router)
+    application.include_router(intelligence_router)
     application.state.settings = resolved_settings
     application.state.rate_limiter = rate_limiter
 
