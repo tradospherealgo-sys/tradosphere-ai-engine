@@ -103,6 +103,9 @@ class Settings(BaseSettings):
         default="wss://public-socket.india.delta.exchange", min_length=1
     )
     delta_rest_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Optional authenticated (read-only) Delta credentials. Absent => public data only.
+    delta_api_key: SecretStr | None = None
+    delta_api_secret: SecretStr | None = None
     market_data_symbols: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["BTCUSD", "ETHUSD", "XRPUSD"]
     )
@@ -329,6 +332,8 @@ class Settings(BaseSettings):
         "local_ai_api_key",
         "alert_webhook_url",
         "alert_telegram_bot_token",
+        "delta_api_key",
+        "delta_api_secret",
         mode="before",
     )
     @classmethod
