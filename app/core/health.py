@@ -162,6 +162,37 @@ def _ai_check(ai_service: Any, settings: Any) -> HealthCheck:
     return HealthCheck(name="ai_provider", state="ok", essential=False, detail=active)
 
 
+def _order_flow_check(svc: Any, settings: Any) -> HealthCheck:
+    """Live order-flow feed. Non-essential: its loss degrades intelligence only,
+    but it must never be reported healthy while the feed is not delivering data."""
+    if svc is None or not getattr(settings, "live_order_flow_enabled", True):
+        return HealthCheck(name="order_flow", state="disabled", essential=False)
+    snap = svc.health_snapshot()  # in-memory only; never blocks
+    st = snap.get("state", "unknown")
+    feed = snap.get("feed", {})
+    detail = (
+        f"state={st} last_message_age_s={feed.get('last_message_age_seconds')} "
+        f"consecutive_failures={feed.get('consecutive_failures')}/{feed.get('max_reconnect_attempts')} "
+        f"reconnects={feed.get('reconnects_total')} last_error={feed.get('last_error_type')} "
+        f"consumer_alive={snap.get('consumer_alive')}"
+    )
+    warm = snap.get("warmup") or {}
+    if warm:
+        detail += " warmup=" + ",".join(
+            f"{tf}:{'ready' if w['ready'] else 'eta' + str(int(w['eta_seconds'])) + 's'}" for tf, w in warm.items()
+        )
+    mapping: dict[str, CheckState] = {
+        "healthy": "ok",
+        "connecting": "warn",
+        "reconnecting": "warn",
+        "degraded": "warn",
+        "disconnected": "fail",
+        "failed": "fail",
+    }
+    state = mapping.get(st, "warn")
+    return HealthCheck(name="order_flow", state=state, essential=False, detail=detail)
+
+
 def evaluate_readiness(state: Any, settings: Any) -> ReadinessReport:
     """Compute readiness from ``app.state`` services. Never raises."""
     checks: list[HealthCheck] = []
@@ -170,6 +201,7 @@ def evaluate_readiness(state: Any, settings: Any) -> ReadinessReport:
         lambda: _market_data_checks(getattr(state, "market_data_service", None), settings),
         lambda: [_monitor_check(getattr(state, "strategy_monitor", None), settings)],
         lambda: [_ai_check(getattr(state, "ai_service", None), settings)],
+        lambda: [_order_flow_check(getattr(state, "live_order_flow_service", None), settings)],
     ):
         try:
             checks.extend(builder())

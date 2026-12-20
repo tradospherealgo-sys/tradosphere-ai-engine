@@ -61,6 +61,10 @@ SCORES_METHODOLOGY = (
 )
 
 
+def _r(v: float | None) -> float | None:
+    return None if v is None else round(v, 9)
+
+
 def _collect_evidence(
     structure: dict[SupportedResolution, MarketStructureSnapshot],
     smc: dict[SupportedResolution, SMCReport],
@@ -137,12 +141,34 @@ def _collect_evidence(
             elif snap.regime == "bearish":
                 conflicts.append(f"volume_contracting_while_bear[{tf}]")
 
+    # Order flow (Task 27A): per-timeframe reports are measured over NESTED,
+    # overlapping trailing windows of one trade tape, so they are not
+    # independent observations.  Reports with an identical measurement
+    # fingerprint (same buy/sell/delta/cvd/book values) are the SAME underlying
+    # evidence and are counted ONCE, tagged with every timeframe that carries
+    # it.  Reports with genuinely different measurements (different windows
+    # that disagree or agree on different numbers) remain separate evidence, so
+    # legitimate multi-horizon agreement is preserved.  Unavailable / partial
+    # reports (no trade prints, insufficient history) contribute nothing.
+    groups: dict[tuple, tuple[str, list[str]]] = {}
     for tf, rep in order_flow.items():
-        key = f"of:{tf}"
-        if rep.aggressive_pressure == "buy":
-            add_bull(f"of_pressure[{tf}]=buy", key)
-        elif rep.aggressive_pressure == "sell":
-            add_bear(f"of_pressure[{tf}]=sell", key)
+        if rep.aggressive_pressure not in ("buy", "sell"):
+            continue
+        if not rep.availability.trade_prints or rep.delta is None:
+            continue  # missing evidence is never positive confirmation
+        fp = (
+            rep.aggressive_pressure,
+            _r(rep.buy_volume), _r(rep.sell_volume), _r(rep.delta), _r(rep.cvd),
+            _r(rep.book_imbalance),
+        )
+        groups.setdefault(fp, (rep.aggressive_pressure, []))[1].append(tf)
+    for fp, (pressure, tfs) in groups.items():
+        label = "+".join(tfs)
+        key = f"of:{fp}"
+        if pressure == "buy":
+            add_bull(f"of_pressure[{label}]=buy", key)
+        else:
+            add_bear(f"of_pressure[{label}]=sell", key)
 
     return bullish, bearish, conflicts
 

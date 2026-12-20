@@ -195,12 +195,13 @@ def create_app(
         # subscribes only to PUBLIC channels (all_trades, l2_orderbook).
         live_feed_client: DeltaMarketFeedClient | None = None
         live_of_svc: LiveOrderFlowService | None = None
-        symbols_env = os.environ.get("TRADOSPHERE_LIVE_SYMBOLS", "BTCUSD,ETHUSD")
-        live_symbols = [s.strip() for s in symbols_env.split(",") if s.strip()]
+        live_symbols = [
+            s.strip() for s in resolved_settings.live_order_flow_symbols.split(",") if s.strip()
+        ]
         live_enabled = (
             resolved_settings.market_data_enabled
             and resolved_settings.app_env != "test"
-            and os.environ.get("TRADOSPHERE_LIVE_ORDER_FLOW", "1") != "0"
+            and resolved_settings.live_order_flow_enabled
             and bool(live_symbols)
         )
         if live_enabled:

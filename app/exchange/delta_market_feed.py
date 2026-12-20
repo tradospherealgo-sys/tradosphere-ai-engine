@@ -127,6 +127,15 @@ class FeedHealth:
     malformed_dropped: int = 0
     unknown_side: int = 0
     reconnects: int = 0
+    # Task 27A lifecycle diagnostics (no secrets: exception *type names* only).
+    last_message_at: float | None = None  # any parsed frame (trade/book/ack), monotonic
+    sessions_started: int = 0
+    sessions_recovered: int = 0  # sessions that met the "stable recovery" definition
+    consecutive_failures: int = 0  # current retry-budget usage
+    last_error_type: str | None = None
+    budget_exhausted: bool = False
+    recovery_cycles: int = 0  # automatic recovery cycles consumed since last stable session
+    recovery_exhausted: bool = False  # terminal: all cycles used, manual start() required
 
 
 @dataclass
@@ -317,6 +326,11 @@ class DeltaMarketFeedClient:
         jitter_factor: float = 0.25,
         max_queue_size: int = 4096,
         trade_id_memory: int = 4096,
+        stable_session_seconds: float = 5.0,
+        stale_message_seconds: float = 60.0,
+        max_recovery_cycles: int = 5,
+        recovery_cooldown_seconds: float = 60.0,
+        max_recovery_cooldown_seconds: float = 900.0,
         connect_fn: Callable[[str], Awaitable[_WsConn]] | None = None,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
@@ -343,6 +357,20 @@ class DeltaMarketFeedClient:
         self.max_backoff_seconds = max_backoff_seconds
         self.jitter_factor = jitter_factor
         self.trade_id_memory = trade_id_memory
+        # A session counts as a *recovered* session (and refunds the retry
+        # budget) only after it has delivered at least one data frame AND stayed
+        # up this long.  Without the duration condition a server that accepts the
+        # socket, emits one frame and drops would keep the budget permanently
+        # refilled and the loop would never terminate.
+        self.stable_session_seconds = stable_session_seconds
+        self.stale_message_seconds = stale_message_seconds
+        # Bounded automatic recovery from ``failed``: after the retry budget is
+        # exhausted the run loop cools down (60 s, doubling, capped) and starts a
+        # fresh budget, at most ``max_recovery_cycles`` times in a row.  A stable
+        # session resets the cycle count.  0 disables auto-recovery.
+        self.max_recovery_cycles = max(0, max_recovery_cycles)
+        self.recovery_cooldown_seconds = recovery_cooldown_seconds
+        self.max_recovery_cooldown_seconds = max_recovery_cooldown_seconds
 
         self._connect_fn = connect_fn or self._default_connect
         self._clock = clock_fn or time.monotonic
@@ -353,6 +381,14 @@ class DeltaMarketFeedClient:
         self._states: dict[str, _SymbolTradeState] = {s: _SymbolTradeState() for s in self.symbols}
         self._ws: _WsConn | None = None
         self._runner: asyncio.Task[None] | None = None
+        self._connecting = False
+        self._started = False
+        self._failed = False
+        self._session_started_at: float | None = None
+        self._session_got_data = False
+        self._next_recovery_at: float | None = None
+        self._attempt = 0  # consecutive failures consumed from the retry budget
+        self._runner_exception_type: str | None = None
 
     async def _default_connect(self, uri: str) -> _WsConn:
         return await websockets.connect(uri, open_timeout=self.open_timeout, ping_interval=20, ping_timeout=10, max_queue=256)
@@ -375,17 +411,89 @@ class DeltaMarketFeedClient:
             return not self._health.connected
         return (self._clock() - self._health.book_last_at) >= self.stale_book_seconds
 
+    @property
+    def state(self) -> str:
+        """Operational state: connecting | healthy | reconnecting | degraded |
+        disconnected | failed.
+
+        * ``failed``       — retry budget exhausted or the run loop crashed; the
+          feed will not recover without an explicit :meth:`start`.
+        * ``disconnected`` — not started, or stopped on request.
+        * ``connecting``   — first connection attempt in progress / awaiting first frame.
+        * ``reconnecting`` — a previously used connection was lost; retrying.
+        * ``degraded``     — socket is up but no frame has arrived within
+          ``stale_message_seconds`` (silent/stale feed).
+        * ``healthy``      — socket up and frames are flowing.
+        """
+        if self._failed:
+            return "failed"
+        if not self._started or self._stopping:
+            return "disconnected"
+        if self._health.connected:
+            last = self._health.last_message_at
+            if last is None:
+                return "connecting" if self._health.sessions_recovered == 0 and self._health.reconnects == 0 else "reconnecting"
+            if (self._clock() - last) >= self.stale_message_seconds:
+                return "degraded"
+            return "healthy"
+        if self._health.reconnects > 0 or self._health.consecutive_failures > 0:
+            return "reconnecting"
+        return "connecting"
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """Secret-free, non-blocking diagnostics for health endpoints."""
+        h = self._health
+        now = self._clock()
+
+        def age(v: float | None) -> float | None:
+            return None if v is None else round(max(0.0, now - v), 3)
+
+        return {
+            "state": self.state,
+            "connected": h.connected,
+            "symbols": list(self.symbols),
+            "last_message_age_seconds": age(h.last_message_at),
+            "last_trade_age_seconds": age(h.trade_last_at),
+            "last_book_age_seconds": age(h.book_last_at),
+            "reconnects_total": h.reconnects,
+            "consecutive_failures": h.consecutive_failures,
+            "max_reconnect_attempts": self.max_reconnect_attempts,
+            "sessions_started": h.sessions_started,
+            "sessions_recovered": h.sessions_recovered,
+            "budget_exhausted": h.budget_exhausted,
+            "recovery_cycles": h.recovery_cycles,
+            "max_recovery_cycles": self.max_recovery_cycles,
+            "recovery_exhausted": h.recovery_exhausted,
+            "next_recovery_in_seconds": (
+                None if self._next_recovery_at is None else round(max(0.0, self._next_recovery_at - now), 3)
+            ),
+            "last_error_type": h.last_error_type,
+            "trade_count": h.trade_count,
+            "book_count": h.book_count,
+            "malformed_dropped": h.malformed_dropped,
+            "runner_alive": self._runner is not None and not self._runner.done(),
+        }
+
     # ---- lifecycle -------------------------------------------------------------------
 
     def start(self) -> asyncio.Task[None]:
         if self._runner is None or self._runner.done():
             self._stopping = False
+            self._failed = False
+            self._started = True
+            self._next_recovery_at = None
+            self._health.recovery_cycles = 0
+            self._health.recovery_exhausted = False
+            self._health.budget_exhausted = False
+            self._health.consecutive_failures = 0
             self._terminated.clear()
             self._runner = asyncio.create_task(self.run())
         return self._runner
 
     async def aclose(self) -> None:
         self._stopping = True
+        self._failed = False  # an intentional stop is "disconnected", not "failed"
+        self._next_recovery_at = None
         self._terminated.set()
         if self._ws is not None:
             try:
@@ -479,6 +587,9 @@ class DeltaMarketFeedClient:
         await ws.send(json.dumps(self._subscribe_payload()))
         logger.info("delta_feed: subscribed channels=%s symbols=%s", list(self.channels), list(self.symbols))
         self._health.connected = True
+        self._health.sessions_started += 1
+        self._session_started_at = self._clock()
+        self._session_got_data = False
         if is_reconnect:
             self._enqueue(FeedReconnectedEvent(attempt=attempt))
 
@@ -495,6 +606,10 @@ class DeltaMarketFeedClient:
 
             if parsed is None:
                 continue
+            self._health.last_message_at = now_mono
+            if not isinstance(parsed, FeedAckEvent):
+                self._session_got_data = True
+                self._refund_budget_if_stable()
             if isinstance(parsed, FeedAckEvent):
                 self._enqueue(parsed)
                 continue
@@ -517,16 +632,46 @@ class DeltaMarketFeedClient:
         jitter = random.uniform(0.0, base * self.jitter_factor) if base > 0 else 0.0
         return base + jitter
 
+    def _refund_budget_if_stable(self) -> None:
+        """Restore the retry budget as soon as the live session proves stable."""
+        if self._health.recovery_cycles and self._session_was_stable():
+            self._health.recovery_cycles = 0  # genuine recovery: next failure starts afresh
+        if self._attempt > 0 and self._session_was_stable():
+            logger.info("delta_feed: session stable; retry budget restored (was %d)", self._attempt)
+            self._attempt = 0
+            self._health.consecutive_failures = 0
+            self._health.sessions_recovered += 1
+
+    def _session_was_stable(self) -> bool:
+        """True when the session that just ended counts as a successful recovery."""
+        if not self._session_got_data or self._session_started_at is None:
+            return False
+        return (self._clock() - self._session_started_at) >= self.stable_session_seconds
+
     async def run(self) -> None:
-        attempt = 0
+        """Connect/stream/reconnect loop.
+
+        Retry budget semantics (Task 27A): ``attempt`` counts *consecutive*
+        failures.  It is refunded when the session that just ended was stable
+        (delivered data and lasted ``stable_session_seconds``), so ordinary
+        drops over weeks of uptime never exhaust it, while a connection that
+        flaps without being useful, or never connects at all, still hits
+        ``max_reconnect_attempts`` and ends in the visible ``failed`` state.
+        """
+        self._attempt = 0
         try:
             while not self._stopping:
-                is_reconnect = attempt > 0
+                is_reconnect = self._attempt > 0 or self._health.sessions_started > 0
+                self._session_got_data = False
+                self._session_started_at = None
+                failure: BaseException | None = None
                 try:
+                    self._connecting = True
                     ws = await self._connect_fn(self.url)
+                    self._connecting = False
                     self._ws = ws
                     try:
-                        await self._run_session(ws, is_reconnect=is_reconnect, attempt=attempt)
+                        await self._run_session(ws, is_reconnect=is_reconnect, attempt=self._attempt)
                     finally:
                         self._health.connected = False
                         try:
@@ -537,27 +682,78 @@ class DeltaMarketFeedClient:
                 except asyncio.CancelledError:
                     raise
                 except (ConnectionClosed, WebSocketException, OSError, asyncio.TimeoutError) as exc:
-                    if self._stopping:
-                        break
-                    attempt += 1
-                    self._health.reconnects += 1
-                    if attempt > self.max_reconnect_attempts:
-                        logger.error("delta_feed: reconnect exhausted after %d attempts: %s", attempt - 1, exc)
-                        break
-                    delay = self._backoff(attempt)
-                    logger.warning("delta_feed: disconnected (%s); reconnecting in %.2fs", type(exc).__name__, delay)
-                    await asyncio.sleep(delay)
+                    failure = exc
                 except Exception as exc:  # defensive — never let the task die silently
-                    logger.exception("delta_feed: unexpected error: %s", exc)
+                    logger.exception("delta_feed: unexpected error: %s", type(exc).__name__)
+                    failure = exc
+                finally:
+                    self._connecting = False
+
+                if failure is None:
+                    # Session returned cleanly (only happens on shutdown).
+                    self._attempt = 0
+                    self._health.consecutive_failures = 0
+                    continue
+                if self._stopping:
+                    break
+                # A session that was stable but ended without a frame arriving
+                # after the stability threshold (e.g. quiet market) still counts.
+                if self._session_was_stable():
+                    if self._attempt > 0:
+                        self._health.sessions_recovered += 1
+                    self._attempt = 0
+                self._attempt += 1
+                attempt = self._attempt
+                self._health.reconnects += 1
+                self._health.consecutive_failures = attempt
+                self._health.last_error_type = type(failure).__name__
+                if attempt > self.max_reconnect_attempts:
+                    self._failed = True
+                    self._health.budget_exhausted = True
+                    logger.error(
+                        "delta_feed: FAILED — reconnect budget exhausted after %d consecutive failures (last=%s)",
+                        attempt - 1,
+                        type(failure).__name__,
+                    )
+                    if self._health.recovery_cycles >= self.max_recovery_cycles:
+                        self._health.recovery_exhausted = True
+                        logger.error(
+                            "delta_feed: automatic recovery exhausted (%d cycles); manual start() required",
+                            self._health.recovery_cycles,
+                        )
+                        break
+                    cooldown = min(
+                        self.max_recovery_cooldown_seconds,
+                        self.recovery_cooldown_seconds * (2 ** self._health.recovery_cycles),
+                    )
+                    self._health.recovery_cycles += 1
+                    self._next_recovery_at = self._clock() + cooldown
+                    logger.warning(
+                        "delta_feed: failed; automatic recovery %d/%d in %.0fs",
+                        self._health.recovery_cycles, self.max_recovery_cycles, cooldown,
+                    )
+                    await asyncio.sleep(cooldown)  # cancellable; stays visibly `failed` meanwhile
                     if self._stopping:
                         break
-                    attempt += 1
-                    self._health.reconnects += 1
-                    if attempt > self.max_reconnect_attempts:
-                        break
-                    await asyncio.sleep(self._backoff(attempt))
-                else:
-                    attempt = 0
+                    self._next_recovery_at = None
+                    self._failed = False
+                    self._health.budget_exhausted = False
+                    self._health.consecutive_failures = 0
+                    self._attempt = 0
+                    continue
+                delay = self._backoff(attempt)
+                logger.warning(
+                    "delta_feed: disconnected (%s); reconnect %d/%d in %.2fs",
+                    type(failure).__name__, attempt, self.max_reconnect_attempts, delay,
+                )
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - last-resort visibility
+            self._failed = True
+            self._runner_exception_type = type(exc).__name__
+            self._health.last_error_type = type(exc).__name__
+            logger.exception("delta_feed: run loop crashed")
         finally:
             self._terminated.set()
             self._health.connected = False

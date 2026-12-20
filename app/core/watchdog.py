@@ -101,4 +101,29 @@ class HealthWatchdog:
                         force=True,
                     )
                 self.alert_active = False
+        await self._check_order_flow(report)
         return report
+
+    async def _check_order_flow(self, report: ReadinessReport) -> None:
+        """Non-essential feed: alert (WARNING) on a failed order-flow feed, resolve on recovery."""
+        chk = next((c for c in report.checks if c.name == "order_flow"), None)
+        if chk is None or chk.state == "disabled":
+            return
+        if chk.state == "fail":
+            self._order_flow_fail_streak = getattr(self, "_order_flow_fail_streak", 0) + 1
+            if self._order_flow_fail_streak >= self._unhealthy_after and not getattr(self, "_order_flow_alert", False):
+                logger.error("Order-flow feed failing: %s", chk.detail or chk.state)
+                await asyncio.to_thread(
+                    self._alerts.raise_alert,
+                    alert_key="system:order_flow",
+                    category="SYSTEM",
+                    severity="WARNING",
+                    title="Live order-flow feed is not operating",
+                    message=(chk.detail or "feed failed")[:500],
+                )
+                self._order_flow_alert = True
+        else:
+            self._order_flow_fail_streak = 0
+            if getattr(self, "_order_flow_alert", False):
+                await asyncio.to_thread(self._alerts.resolve_alert, "system:order_flow")
+                self._order_flow_alert = False

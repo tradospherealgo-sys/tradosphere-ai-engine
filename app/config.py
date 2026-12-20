@@ -7,7 +7,7 @@ import os
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.security import is_loopback_host
@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     alert_notify_min_severity: Literal["WARNING", "ERROR", "CRITICAL"] = "WARNING"
     alert_notify_cooldown_seconds: float = Field(default=900.0, ge=0, le=86400)
     health_watchdog_enabled: bool = True
+    # Live Delta order-flow feed (Task 27A: moved from raw os.environ reads into
+    # Settings so .env is honoured).  Legacy TRADOSPHERE_* names remain accepted.
+    live_order_flow_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("LIVE_ORDER_FLOW_ENABLED", "TRADOSPHERE_LIVE_ORDER_FLOW"),
+    )
+    live_order_flow_symbols: str = Field(
+        default="BTCUSD,ETHUSD",
+        validation_alias=AliasChoices("LIVE_ORDER_FLOW_SYMBOLS", "TRADOSPHERE_LIVE_SYMBOLS"),
+    )
     health_watchdog_interval_seconds: float = Field(default=60.0, ge=5, le=3600)
     database_enabled: bool = False
     database_url: SecretStr | None = None
