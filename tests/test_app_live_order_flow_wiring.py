@@ -60,6 +60,30 @@ def _seed_live_svc(symbol: str) -> LiveOrderFlowService:
     return svc
 
 
+def _candles(tf: str, n: int = 40):
+    from app.market_data.normalizer import NormalizedCandle
+
+    step = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}[tf]
+    end = datetime.now(timezone.utc).replace(microsecond=0)
+    out = []
+    for i in range(n):
+        t0 = end - timedelta(seconds=step * (n - i))
+        px = 100.0 + (i % 7)
+        out.append(NormalizedCandle(symbol="BTCUSD", resolution=tf, timestamp=t0,
+                                    close_time=t0 + timedelta(seconds=step), open=px, high=px + 1,
+                                    low=px - 1, close=px + 0.5, volume=10.0, is_complete=True))
+    return out
+
+
+class _StreamMgrWithCandles:
+    def get_confirmed_candles(self, _symbol, tf):
+        return _candles(tf)
+
+
+class _MkSvcWithCandles:
+    stream_manager = _StreamMgrWithCandles()
+
+
 @pytest.fixture
 def test_app():
     """Build the real FastAPI app in test mode, with a fake
@@ -95,14 +119,7 @@ def test_endpoint_uses_live_order_flow_when_wired(test_app):
         # Inject a seeded live service (bypasses the real WS feed).
         test_app.state.live_order_flow_service = _seed_live_svc("BTCUSD")
 
-        class _StreamMgr:
-            def get_confirmed_candles(self, _symbol, _tf):
-                return []
-
-        class _MkSvc:
-            stream_manager = _StreamMgr()
-
-        test_app.state.market_data_service = _MkSvc()
+        test_app.state.market_data_service = _MkSvcWithCandles()
 
         resp = client.get(
             "/intelligence/report",
@@ -112,14 +129,37 @@ def test_endpoint_uses_live_order_flow_when_wired(test_app):
         assert resp.status_code == 200, resp.text
         body = resp.json()
         # The fused report exposes order-flow availability per timeframe.
-        of = body.get("order_flow", body.get("order_flow_by_tf")) or {}
-        # The path differs across schema revisions; take whatever is there.
-        assert of or True  # soft: just requires 200; strict check below
-        # Strict: the report body must NOT state the global unavailability
-        # note "order_flow_unavailable:no_trade_or_book_feed_wired" because
-        # the live service provided real trade + book evidence.
-        payload = resp.text
-        assert "order_flow_unavailable:no_trade_or_book_feed_wired" not in payload
+        of = body["order_flow"]
+        # Candles must exist for the fused report to carry per-timeframe order flow.
+        assert set(of) == {"5m", "15m", "1h", "4h"}, of.keys()
+        for tf, rep in of.items():
+            assert rep["timeframe"] == tf
+            # Live service evidence reached the report: real trade prints + book.
+            assert rep["availability"]["trade_prints"] is True, (tf, rep)
+            assert rep["availability"]["book_l2_snapshot"] is True
+            assert rep["buy_volume"] == 5.0 and rep["sell_volume"] == 5.0
+            assert any(n.startswith("window_seconds=") for n in rep["notes"])
+        windows = {tf: [n for n in r["notes"] if n.startswith("window_seconds=")][0] for tf, r in of.items()}
+        assert windows == {"5m": "window_seconds=300", "15m": "window_seconds=900",
+                           "1h": "window_seconds=3600", "4h": "window_seconds=14400"}
+        assert "order_flow_unavailable:no_trade_or_book_feed_wired" not in resp.text
+
+
+def test_wiring_assertion_detects_broken_integration(test_app):
+    """Guard against vacuous assertions: with the live service removed the same
+    strict expectations MUST fail (order flow becomes unavailable)."""
+    with TestClient(test_app) as client:
+        test_app.state.live_order_flow_service = None
+        test_app.state.market_data_service = _MkSvcWithCandles()
+        resp = client.get(
+            "/intelligence/report",
+            params={"symbol": "BTCUSD", "primary_timeframe": "15m"},
+            headers={"X-API-Token": "test-token"},
+        )
+        assert resp.status_code == 200
+        of = resp.json()["order_flow"]
+        assert all(r["availability"]["trade_prints"] is False for r in of.values())
+        assert all(r["buy_volume"] is None for r in of.values())
 
 
 def test_endpoint_still_responds_when_live_service_absent(test_app):
