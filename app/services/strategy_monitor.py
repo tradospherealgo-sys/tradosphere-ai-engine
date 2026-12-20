@@ -23,6 +23,7 @@ from app.alerts.service import AlertService
 from app.database.models import StrategyEvaluationRecord
 from app.database.repositories import StrategyRepository, compute_strategy_config_hash
 from app.core.log_throttle import LogThrottle
+from app.intelligence.annotation import IntelligenceAnnotation
 from app.database.session import DatabaseManager, DatabaseUnavailableError
 from app.market_data.normalizer import RESOLUTION_SECONDS, NormalizedCandle, SupportedResolution
 from app.paper_trading.service import PaperTradingService
@@ -58,6 +59,8 @@ class StrategyMonitorStatus(BaseModel):
     db_outage_since: datetime | None = None
     db_deferred_evaluations_total: int = 0
     degraded_mode_note: str | None = None
+    # Advisory intelligence annotations per stream (read-only; never used for decisions).
+    intelligence_annotations: dict[str, IntelligenceAnnotation] = {}
 
 
 def signal_identity(setup: TradeSetup, resolution: str) -> str:
@@ -146,6 +149,9 @@ class StrategyMonitorService:
         self._last_error: str | None = None
         # DB-outage handling (Task 27A)
         self._log_throttle = LogThrottle(60.0)
+        # Optional read-only annotator (Task 27A-F). Written by evaluate_once only; read by get_status only.
+        self.intelligence_annotator: Any = None
+        self._annotations: dict[str, IntelligenceAnnotation] = {}
         self._db_degraded = False
         self._db_outage_since: datetime | None = None
         self._db_deferred_evals_total = 0
@@ -175,6 +181,17 @@ class StrategyMonitorService:
                 "%d repeats suppressed; latest %s %s)",
                 self._db_deferred_evals_total, suppressed, symbol, resolution,
             )
+
+    def _annotate_readonly(self, symbol: str, resolution: SupportedResolution, direction: str) -> None:
+        """Record an advisory intelligence annotation. Observer only: result is stored
+        for display and never consulted by acceptance, risk or execution code."""
+        annotator = self.intelligence_annotator
+        if annotator is None:
+            return
+        try:
+            self._annotations[f"{symbol}:{resolution}"] = annotator.annotate(symbol, resolution, direction)
+        except Exception:  # pragma: no cover - annotator already guards itself
+            logger.debug("intelligence annotation failed", exc_info=True)
 
     def _note_db_recovered(self) -> None:
         if self._db_degraded:
@@ -300,6 +317,8 @@ class StrategyMonitorService:
                 config=self._strategy_config,
                 persist_evaluation=False,
             )
+
+            self._annotate_readonly(symbol, resolution, setup.direction)
 
             eval_record_id: str | None = None
             persisted_ok = self._db is None or not self._db.enabled
@@ -702,6 +721,7 @@ class StrategyMonitorService:
             db_outage_since=self._db_outage_since,
             db_deferred_evaluations_total=self._db_deferred_evals_total,
             degraded_mode_note=self._DEGRADED_NOTE if self._db_degraded else None,
+            intelligence_annotations=dict(self._annotations),
             tracked_streams={
                 f"{sym}:{res}": ts
                 for (sym, res), ts in sorted(self._last_evaluated_candle_ts.items())

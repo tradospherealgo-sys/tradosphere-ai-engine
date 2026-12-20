@@ -126,6 +126,22 @@ export function useBufferedCandlesQuery(
   });
 }
 
+export function useIntelligenceReportQuery(
+  symbol: string,
+  primaryTimeframe: SupportedResolution,
+) {
+  return useQuery({
+    queryKey: ["intelligence-report", symbol, primaryTimeframe],
+    queryFn: ({ signal }) =>
+      apiClient.getIntelligenceReport(symbol, primaryTimeframe, signal),
+    enabled: symbol.trim().length > 0,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+}
+
 export function useDailyPivotsQuery(symbol: string) {
   return useQuery({
     queryKey: queryKeys.dailyPivots(symbol),

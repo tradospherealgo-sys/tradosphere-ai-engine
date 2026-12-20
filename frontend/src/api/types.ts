@@ -948,3 +948,39 @@ export interface SoakSummaryResponse {
   last_retention_cleanup_at?: string | null;
   last_retention_result?: Record<string, number> | null;
 }
+
+// ---- /intelligence/report (read-only; mirrors app/intelligence/schemas.py) -----------
+export interface IntelligenceOrderFlowReport {
+  timeframe: SupportedResolution;
+  availability: { trade_prints: boolean; book_l2_snapshot: boolean };
+  buy_volume: number | null;
+  sell_volume: number | null;
+  delta: number | null;
+  cvd: number | null;
+  book_imbalance: number | null;
+  aggressive_pressure: "buy" | "sell" | "balanced" | "unknown";
+  notes: string[];
+}
+
+export interface IntelligenceReport {
+  instrument: string;
+  primary_timeframe: SupportedResolution;
+  generated_at: string;
+  regime: string;
+  directional_bias: "bullish" | "bearish" | "mixed" | "undetermined";
+  order_flow: Partial<Record<SupportedResolution, IntelligenceOrderFlowReport>>;
+  bullish_evidence: string[];
+  bearish_evidence: string[];
+  conflicting_evidence: string[];
+  per_timeframe_freshness_seconds: Partial<Record<SupportedResolution, number>>;
+  data_quality_ok: boolean;
+  data_quality_issues: string[];
+  invalidation_conditions: string[];
+  no_trade_reasons: string[];
+  scores: {
+    directional_score: number;
+    evidence_strength: number;
+    conflict_ratio: number;
+    methodology: string;
+  };
+}

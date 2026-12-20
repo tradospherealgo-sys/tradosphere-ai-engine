@@ -90,6 +90,7 @@ class Settings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("LIVE_ORDER_FLOW_ENABLED", "TRADOSPHERE_LIVE_ORDER_FLOW"),
     )
+    intelligence_annotation_enabled: bool = True  # read-only advisory annotations on evaluations
     live_order_flow_symbols: str = Field(
         default="BTCUSD,ETHUSD",
         validation_alias=AliasChoices("LIVE_ORDER_FLOW_SYMBOLS", "TRADOSPHERE_LIVE_SYMBOLS"),

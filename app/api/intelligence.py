@@ -8,18 +8,15 @@ cannot bypass risk controls.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import cast
-
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.intelligence.fusion import build_intelligence
-from app.intelligence.schemas import IntelligenceReport, OrderFlowReport
-from app.market_data.normalizer import NormalizedCandle, SupportedResolution
+from app.intelligence.schemas import IntelligenceReport
+from app.intelligence.service import SUPPORTED_TIMEFRAMES, CandleFetchError, build_report
+from app.market_data.normalizer import SupportedResolution
 
 router = APIRouter(tags=["intelligence"])
 
-_SUPPORTED_TFS: tuple[SupportedResolution, ...] = ("4h", "1h", "15m", "5m")
+_SUPPORTED_TFS = SUPPORTED_TIMEFRAMES
 
 
 def _service_from_request(request: Request):
@@ -34,7 +31,15 @@ def _service_from_request(request: Request):
     return service, stream
 
 
-@router.get("/intelligence/report", response_model=IntelligenceReport)
+@router.get(
+    "/intelligence/report",
+    response_model=IntelligenceReport,
+    responses={
+        400: {"description": "primary_timeframe outside supported set, or empty symbol"},
+        502: {"description": "candle buffer read failed (candle_fetch_failed:<tf>:...)"},
+        503: {"description": "market data service / stream manager unavailable"},
+    },
+)
 async def intelligence_report(
     request: Request,
     symbol: str = Query(..., min_length=1, max_length=64),
@@ -52,30 +57,8 @@ async def intelligence_report(
     if not symbol_clean:
         raise HTTPException(status_code=400, detail="symbol_required")
 
-    candles_by_tf: dict[SupportedResolution, list[NormalizedCandle]] = {}
-    for tf in _SUPPORTED_TFS:
-        try:
-            buffered = stream.get_confirmed_candles(symbol_clean, tf)
-        except Exception as exc:  # pragma: no cover - defensive
-            raise HTTPException(status_code=502, detail=f"candle_fetch_failed:{tf}:{exc}")
-        candles_by_tf[tf] = list(cast(list, buffered) or [])
-
-    # Task 25A: pull live Delta order-flow evidence into the fusion layer
-    # when the live feed is wired. Falls back to the unavailable-report
-    # path inside build_intelligence otherwise — never fabricated.
-    now = datetime.now(timezone.utc)
-    order_flow_by_tf: dict[SupportedResolution, OrderFlowReport] | None = None
     live_svc = getattr(request.app.state, "live_order_flow_service", None)
-    if live_svc is not None:
-        order_flow_by_tf = {
-            tf: live_svc.report(symbol_clean, timeframe=tf, now=now)
-            for tf in _SUPPORTED_TFS
-        }
-
-    return build_intelligence(
-        instrument=symbol_clean,
-        primary_timeframe=primary_timeframe,
-        candles_by_tf=candles_by_tf,
-        order_flow_by_tf=order_flow_by_tf,
-        now=now,
-    )
+    try:
+        return build_report(stream, live_svc, symbol_clean, primary_timeframe)
+    except CandleFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))

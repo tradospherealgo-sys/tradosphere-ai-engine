@@ -4,6 +4,7 @@ import type {
   ChartAnalysisResponse,
   DailyPivotsResponse,
   DatabaseStatus,
+  IntelligenceReport,
   MarketDataCandlesResponse,
   MarketDataHealthStatus,
   PaginatedBacktestRunsResponse,
@@ -295,6 +296,17 @@ export const apiClient = {
     offset: number;
   }> {
     return requestJson("/market-data/history", { params, signal });
+  },
+
+  getIntelligenceReport(
+    symbol: string,
+    primaryTimeframe: SupportedResolution,
+    signal?: AbortSignal,
+  ): Promise<IntelligenceReport> {
+    return requestJson<IntelligenceReport>("/intelligence/report", {
+      params: { symbol, primary_timeframe: primaryTimeframe },
+      signal,
+    });
   },
 
   getDailyPivots(

@@ -154,6 +154,14 @@ def create_app(
             strategy_monitor=monitor_svc,
         )
 
+        if resolved_settings.intelligence_annotation_enabled and monitor_svc.intelligence_annotator is None:
+            from app.intelligence.annotation import IntelligenceAnnotator
+
+            monitor_svc.intelligence_annotator = IntelligenceAnnotator(
+                lambda: service.stream_manager,
+                lambda: getattr(fastapi_app.state, "live_order_flow_service", None),
+            )
+
         fastapi_app.state.settings = resolved_settings
         backtest_runner = getattr(fastapi_app.state, "backtest_runner", None) or BacktestRunner(
             kind=resolved_settings.backtest_executor
