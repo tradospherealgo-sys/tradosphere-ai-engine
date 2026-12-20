@@ -67,7 +67,7 @@ def detect_liquidity_sweeps(
     swings: Sequence[SwingPoint],
     *,
     timeframe: SupportedResolution,
-    lookback_bars: int = 20,
+    lookback_bars: int | None = 20,
     min_penetration_pct: float = 0.0,
     reclaim_tolerance_pct: float = 0.0,
 ) -> list[LiquiditySweep]:
@@ -76,35 +76,47 @@ def detect_liquidity_sweeps(
     Look-ahead rule: A swing point `s` is eligible to be swept by `candles[k]`
     ONLY if `s.confirmed_at <= candles[k].timestamp` AND no earlier bar in
     `(s.bar_index, k)` already penetrated or closed beyond `s.price`.
+
+    ``lookback_bars`` limits which candles may *be the sweep candle*: only the
+    last ``lookback_bars`` candles of the supplied series are reported.  This
+    window is anchored to the END of the series, so the reported set depends on
+    where the series ends (fine for "what swept recently?" live queries, but
+    NOT prefix-stable).  Pass ``lookback_bars=None`` to scan the whole series;
+    that mode is prefix-stable (a sweep at candle k is reported identically by
+    any series that contains candles 0..k) and is what historical / ML feature
+    generation must use (Task 26D audit).
+
+    Complexity is O(sum of distance from each swing to its first penetration)
+    instead of the previous O(n) scan *per candle* per swing.
     """
-    if lookback_bars < 1:
+    if lookback_bars is not None and lookback_bars < 1:
         raise ValueError("lookback_bars must be >= 1")
     if min_penetration_pct < 0.0 or reclaim_tolerance_pct < 0.0:
         raise ValueError("Sweep tolerances cannot be negative")
     if not candles or not swings:
         return []
 
-    start_idx = max(0, len(candles) - lookback_bars)
+    total = len(candles)
+    start_idx = 0 if lookback_bars is None else max(0, total - lookback_bars)
     sweeps: list[LiquiditySweep] = []
 
     for swing in swings:
-        for k in range(start_idx, len(candles)):
+        for k in range(swing.bar_index + 1, total):
             candle = candles[k]
-            if k <= swing.bar_index:
-                continue
-            # Strict anti-look-ahead: swing must be confirmed before sweep candle opens.
-            if swing.confirmed_at > candle.timestamp:
-                continue
-
             if swing.kind == "low":
-                # Swing must still be intact prior to candle k
-                if any(candles[m].low < swing.price for m in range(swing.bar_index + 1, k)):
-                    break
                 if candle.low >= swing.price:
                     continue
+            else:
+                if candle.high <= swing.price:
+                    continue
+            # First penetration of this swing: the swing is consumed here,
+            # whether or not it yields a reportable sweep.
+            if k < start_idx or swing.confirmed_at > candle.timestamp:
+                break
+            if swing.kind == "low":
                 penetration_pct = (swing.price - candle.low) / swing.price
                 if penetration_pct < min_penetration_pct:
-                    continue
+                    break
                 reclaim_ok = (
                     candle.close > swing.price
                     if reclaim_tolerance_pct == 0.0
@@ -123,17 +135,10 @@ def detect_liquidity_sweeps(
                             penetration_pct=penetration_pct,
                         )
                     )
-                # Once penetrated, this swing is consumed regardless of reclaim
-                break
-
-            else:  # swing.kind == "high"
-                if any(candles[m].high > swing.price for m in range(swing.bar_index + 1, k)):
-                    break
-                if candle.high <= swing.price:
-                    continue
+            else:
                 penetration_pct = (candle.high - swing.price) / swing.price
                 if penetration_pct < min_penetration_pct:
-                    continue
+                    break
                 reclaim_ok = (
                     candle.close < swing.price
                     if reclaim_tolerance_pct == 0.0
@@ -152,7 +157,7 @@ def detect_liquidity_sweeps(
                             penetration_pct=penetration_pct,
                         )
                     )
-                break
+            break
 
     sweeps.sort(key=lambda item: item.sweep_candle_timestamp)
     return sweeps

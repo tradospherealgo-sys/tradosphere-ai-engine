@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.log_throttle import LogThrottle
 from app.alerts.service import AlertService
 from app.config import Settings
 from app.database.repositories import (
@@ -336,6 +337,7 @@ class MarketDataService:
 
         self._last_db_write_at: datetime | None = None
         self._last_db_write_ok: bool | None = None
+        self._db_log_throttle = LogThrottle(60.0)
         self._last_db_error: str | None = None
         self._db_successful_writes: int = 0
         self._db_failed_writes: int = 0
@@ -756,6 +758,9 @@ class MarketDataService:
                 raise RuntimeError(f"Database unavailable ({status.last_error or status.status})")
             await self.database_manager.run_in_thread(fn)
             self._last_db_write_at = self._utc_now()
+            if self._last_db_write_ok is False:
+                logger.info("Database persistence recovered")
+                self._db_log_throttle.reset("db_write_failed")
             self._last_db_write_ok = True
             self._last_db_error = None
             self._db_successful_writes += 1
@@ -767,7 +772,12 @@ class MarketDataService:
             self._last_db_error = type(exc).__name__
             self._db_failed_writes += 1
             self._db_sync_needed = True
-            logger.warning("Database persistence failed (%s)", self._last_db_error)
+            emit, suppressed = self._db_log_throttle.allow("db_write_failed")
+            if emit:
+                logger.warning(
+                    "Database persistence failed (%s); %d repeats suppressed; recovery sync queued",
+                    self._last_db_error, suppressed,
+                )
             await self._raise_alert_safe(
                 alert_key="database:write",
                 category="DATABASE",

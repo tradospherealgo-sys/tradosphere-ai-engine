@@ -22,6 +22,8 @@ from app.execution.fill_model import (
 from app.alerts.service import AlertService
 from app.database.models import StrategyEvaluationRecord
 from app.database.repositories import StrategyRepository, compute_strategy_config_hash
+from app.core.log_throttle import LogThrottle
+from app.intelligence.annotation import IntelligenceAnnotation
 from app.database.session import DatabaseManager, DatabaseUnavailableError
 from app.market_data.normalizer import RESOLUTION_SECONDS, NormalizedCandle, SupportedResolution
 from app.paper_trading.service import PaperTradingService
@@ -52,6 +54,13 @@ class StrategyMonitorStatus(BaseModel):
     last_evaluated_timeframe: str | None = None
     last_error: str | None = None
     tracked_streams: dict[str, datetime] = {}
+    # Task 27A: explicit database-outage disclosure.
+    db_degraded: bool = False
+    db_outage_since: datetime | None = None
+    db_deferred_evaluations_total: int = 0
+    degraded_mode_note: str | None = None
+    # Advisory intelligence annotations per stream (read-only; never used for decisions).
+    intelligence_annotations: dict[str, IntelligenceAnnotation] = {}
 
 
 def signal_identity(setup: TradeSetup, resolution: str) -> str:
@@ -138,6 +147,64 @@ class StrategyMonitorService:
         self._last_evaluated_symbol: str | None = None
         self._last_evaluated_timeframe: str | None = None
         self._last_error: str | None = None
+        # DB-outage handling (Task 27A)
+        self._log_throttle = LogThrottle(60.0)
+        # Optional read-only annotator (Task 27A-F). Written by evaluate_once only; read by get_status only.
+        self.intelligence_annotator: Any = None
+        self._annotations: dict[str, IntelligenceAnnotation] = {}
+        self._db_degraded = False
+        self._db_outage_since: datetime | None = None
+        self._db_deferred_evals_total = 0
+        self._db_deferred_keys: OrderedDict[str, None] = OrderedDict()
+
+    _DEGRADED_NOTE = (
+        "PostgreSQL unavailable: strategy evaluation, paper-bar processing, signal alerts and "
+        "paper execution are DEFERRED (nothing is persisted or executed). Signals are not "
+        "discarded: the latest closed bar per stream is re-evaluated when the database "
+        "recovers; bars that closed and were superseded during the outage are not evaluated "
+        "retroactively."
+    )
+
+    def _note_db_outage(self, eval_key: str, symbol: str, resolution: str) -> None:
+        if not self._db_degraded:
+            self._db_degraded = True
+            self._db_outage_since = datetime.now(timezone.utc)
+        if eval_key not in self._db_deferred_keys:  # count each deferred evaluation once
+            self._db_deferred_keys[eval_key] = None
+            self._db_deferred_evals_total += 1
+            while len(self._db_deferred_keys) > 1000:
+                self._db_deferred_keys.popitem(last=False)
+        emit, suppressed = self._log_throttle.allow("db_outage")
+        if emit:
+            logger.warning(
+                "PostgreSQL unavailable: strategy evaluation deferred (%d deferred so far, "
+                "%d repeats suppressed; latest %s %s)",
+                self._db_deferred_evals_total, suppressed, symbol, resolution,
+            )
+
+    def _annotate_readonly(self, symbol: str, resolution: SupportedResolution, direction: str) -> None:
+        """Record an advisory intelligence annotation. Observer only: result is stored
+        for display and never consulted by acceptance, risk or execution code."""
+        annotator = self.intelligence_annotator
+        if annotator is None:
+            return
+        try:
+            self._annotations[f"{symbol}:{resolution}"] = annotator.annotate(symbol, resolution, direction)
+        except Exception:  # pragma: no cover - annotator already guards itself
+            logger.debug("intelligence annotation failed", exc_info=True)
+
+    def _note_db_recovered(self) -> None:
+        if self._db_degraded:
+            logger.info(
+                "PostgreSQL recovered after outage since %s; resuming strategy evaluation "
+                "(%d evaluations were deferred)",
+                self._db_outage_since, self._db_deferred_evals_total,
+            )
+            self._db_degraded = False
+            self._db_outage_since = None
+            self._db_deferred_keys.clear()
+            self._log_throttle.reset("db_outage")
+            self._log_throttle.reset("db_paused_bar")
 
     def notify_confirmed_candles(
         self,
@@ -215,6 +282,16 @@ class StrategyMonitorService:
                 db_status = await self._db.aensure_connected()
                 db_connected = db_status.connected
 
+            if self._db is not None and self._db.enabled:
+                if db_connected:
+                    self._note_db_recovered()
+                elif not force:
+                    # Database is a hard requirement for persisting evaluations, alerts and
+                    # paper trading.  Defer (do not discard, do not half-process): the eval
+                    # key is NOT marked seen, so the bar is evaluated once after recovery.
+                    self._note_db_outage(eval_key, symbol, resolution)
+                    return None
+
             if not force:
                 if eval_key in self._eval_keys_seen:
                     self._duplicate_evals_skipped += 1
@@ -241,6 +318,8 @@ class StrategyMonitorService:
                 persist_evaluation=False,
             )
 
+            self._annotate_readonly(symbol, resolution, setup.direction)
+
             eval_record_id: str | None = None
             persisted_ok = self._db is None or not self._db.enabled
             if self._db is not None and self._db.enabled and db_connected:
@@ -264,6 +343,12 @@ class StrategyMonitorService:
             # Never mark an evaluation finalized or trigger downstream signal execution
             # if required database persistence failed.
             if self._db is not None and self._db.enabled and not persisted_ok:
+                if not self._db.get_status().connected:
+                    # The connection died mid-evaluation (cached "connected" state was stale:
+                    # first detection of a real outage).  Treat exactly like a detected
+                    # outage: defer, count once, leave the bar unmarked for re-evaluation.
+                    self._note_db_outage(eval_key, symbol, resolution)
+                    return None
                 self._evaluations_total += 1
                 self._last_evaluation_at = datetime.now(timezone.utc)
                 self._last_evaluated_symbol = symbol
@@ -378,7 +463,12 @@ class StrategyMonitorService:
                 )
         except DatabaseUnavailableError as exc:
             self._last_error = str(exc)
-            logger.warning("Paused paper bar processing during DB outage: %s", self._last_error)
+            emit, suppressed = self._log_throttle.allow("db_paused_bar")
+            if emit:
+                logger.warning(
+                    "Paused paper bar processing during DB outage: %s (%d repeats suppressed)",
+                    self._last_error, suppressed,
+                )
 
     async def _handle_accepted_signal(
         self,
@@ -599,7 +689,8 @@ class StrategyMonitorService:
                 if self._md._stopping:
                     break
                 await self.scan_all_streams()
-                self._last_error = None
+                if not self._db_degraded:
+                    self._last_error = None
         finally:
             self._is_running = False
 
@@ -625,7 +716,12 @@ class StrategyMonitorService:
             last_evaluation_at=self._last_evaluation_at,
             last_evaluated_symbol=self._last_evaluated_symbol,
             last_evaluated_timeframe=self._last_evaluated_timeframe,
-            last_error=last_err,
+            last_error=last_err or (self._DEGRADED_NOTE if self._db_degraded else None),
+            db_degraded=self._db_degraded,
+            db_outage_since=self._db_outage_since,
+            db_deferred_evaluations_total=self._db_deferred_evals_total,
+            degraded_mode_note=self._DEGRADED_NOTE if self._db_degraded else None,
+            intelligence_annotations=dict(self._annotations),
             tracked_streams={
                 f"{sym}:{res}": ts
                 for (sym, res), ts in sorted(self._last_evaluated_candle_ts.items())

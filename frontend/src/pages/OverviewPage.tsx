@@ -22,6 +22,7 @@ import {
   type TimezoneDisplay,
 } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace";
+import { IntelligencePanel } from "@/components/IntelligencePanel";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -546,6 +547,9 @@ export default function OverviewPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* B2. Market Intelligence (read-only /intelligence/report) */}
+      <IntelligencePanel symbol={symbol} resolution={resolution} />
 
       {/* C. Strategy Intelligence */}
       <Card>

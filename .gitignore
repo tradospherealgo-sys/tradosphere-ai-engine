@@ -17,3 +17,15 @@ node_modules/
 !.env.example
 .claude/settings.local.json
 .runtime/
+
+# Generated historical market data (Task 26B) — do not commit
+data/candles/
+# Generated ML feature datasets (Task 26C) — do not commit
+data/features/
+# Generated ML label datasets (Task 26F) — do not commit
+data/labels/
+
+.venv-mac/
+
+# Generated Parquet backups from Task 26B promotion — do not commit
+data/backups_pre_*/
