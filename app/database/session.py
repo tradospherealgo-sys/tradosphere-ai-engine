@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
+from app.core.log_throttle import LogThrottle
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -93,6 +94,22 @@ class DatabaseManager:
         self._last_checked_at: datetime | None = None
         self._last_error: str | None = None
         self._dialect: str | None = _safe_dialect_name(database_url)
+        # Task 27A-C: outage logs are rate-limited; recovery is logged once.
+        self._log_throttle = LogThrottle(60.0)
+        self._in_outage = False
+
+    def _log_failure(self, kind: str, message: str) -> None:
+        self._in_outage = True
+        emit, suppressed = self._log_throttle.allow("db_" + kind)
+        if emit:
+            logger.warning("%s (%s); %d repeats suppressed", message, self._last_error, suppressed)
+
+    def _log_recovered(self) -> None:
+        if self._in_outage:
+            self._in_outage = False
+            self._log_throttle.reset("db_ping")
+            self._log_throttle.reset("db_connect")
+            logger.info("Database connectivity recovered")
 
     @classmethod
     def from_settings(cls, settings: Settings) -> DatabaseManager:
@@ -185,7 +202,7 @@ class DatabaseManager:
                 self._connected = False
                 self._last_checked_at = self._utc_now()
                 self._last_error = _sanitize_db_error(exc)
-            logger.warning("Database connection failed (%s)", self._last_error)
+            self._log_failure("connect", "Database connection failed")
             return self.get_status()
 
     async def aconnect(self) -> DatabaseStatus:
@@ -214,7 +231,9 @@ class DatabaseManager:
                 self._connected = False
                 self._last_checked_at = self._utc_now()
                 self._last_error = _sanitize_db_error(exc)
-                logger.warning("Database health ping failed (%s)", self._last_error)
+            self._log_failure("ping", "Database health ping failed")
+            return self.get_status()
+        self._log_recovered()
         return self.get_status()
 
     async def aping(self) -> DatabaseStatus:
